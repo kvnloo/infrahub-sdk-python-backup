@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import warnings
 from copy import deepcopy
 from dataclasses import dataclass, field
 from io import BytesIO
@@ -107,6 +108,139 @@ async def test_relationship_input_shapes(
     assert data == case.expected_object_input
     # The next mutation of the node must start from the same input.
     assert node._node_metadata_input == case.node_metadata
+
+
+@dataclass
+class LinkOwnerCase:
+    name: str
+    data: dict[str, Any]
+    expected_object_input: dict[str, Any]
+    expected_warning: str | None
+
+
+def _link_owner_warning(relationships: str) -> str:
+    return (
+        "This Infrahub server stores no owner on the link to a peer, so '_relation__owner' is not sent for "
+        f"{relationships} of BuiltinLocation. Use 'owners' on the relationship to set the owners of the relationship."
+    )
+
+
+LINK_OWNER_CASES = [
+    LinkOwnerCase(
+        name="peers",
+        data={**LOCATION, "tags": [{"id": "t1", "_relation__owner": "g1"}]},
+        expected_object_input={**LOCATION, "tags": {"peers": [{"id": "t1"}]}},
+        expected_warning=_link_owner_warning("'tags'"),
+    ),
+    LinkOwnerCase(
+        name="peer",
+        data={**LOCATION, "primary_tag": {"id": "p1", "_relation__owner": "g1"}},
+        expected_object_input={**LOCATION, "primary_tag": {"peer": {"id": "p1"}}},
+        expected_warning=_link_owner_warning("'primary_tag'"),
+    ),
+    LinkOwnerCase(
+        name="other-link-properties-kept",
+        data={**LOCATION, "primary_tag": {"id": "p1", "_relation__owner": "g1", "_relation__is_protected": True}},
+        expected_object_input={**LOCATION, "primary_tag": {"peer": {"id": "p1", "_relation__is_protected": True}}},
+        expected_warning=_link_owner_warning("'primary_tag'"),
+    ),
+    LinkOwnerCase(
+        name="two-relationships-one-warning",
+        data={
+            **LOCATION,
+            "tags": [{"id": "t1", "_relation__owner": "g1"}, {"id": "t2", "_relation__owner": "g1"}],
+            "primary_tag": {"id": "p1", "_relation__owner": "g1"},
+        },
+        expected_object_input={
+            **LOCATION,
+            "tags": {"peers": [{"id": "t1"}, {"id": "t2"}]},
+            "primary_tag": {"peer": {"id": "p1"}},
+        },
+        expected_warning=_link_owner_warning("'tags', 'primary_tag'"),
+    ),
+    LinkOwnerCase(
+        name="no-link-owner",
+        data={**LOCATION, "tags": [{"id": "t1"}], "primary_tag": {"id": "p1", "_relation__is_protected": True}},
+        expected_object_input={
+            **LOCATION,
+            "tags": {"peers": [{"id": "t1"}]},
+            "primary_tag": {"peer": {"id": "p1", "_relation__is_protected": True}},
+        },
+        expected_warning=None,
+    ),
+]
+
+
+@pytest.mark.parametrize("case", [pytest.param(tc, id=tc.name) for tc in LINK_OWNER_CASES])
+@pytest.mark.parametrize("client_type", client_types)
+async def test_relationship_input_object_sends_no_link_owner(
+    clients: BothClients, location_schema: NodeSchemaAPI, client_type: str, case: LinkOwnerCase
+) -> None:
+    node = _build_location(clients, client_type, location_schema, deepcopy(case.data))
+    data = node._generate_input_data()["data"]["data"]
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        node._use_relationship_input_objects(data)
+
+    assert data == case.expected_object_input
+    assert [(warning.category, str(warning.message)) for warning in caught] == (
+        [(DeprecationWarning, case.expected_warning)] if case.expected_warning else []
+    )
+
+
+@dataclass
+class LinkOwnerSaveCase:
+    name: str
+    takes_objects: bool
+    expected_in_query: str
+    expected_warnings: int
+
+
+LINK_OWNER_SAVE_CASES = [
+    LinkOwnerSaveCase(
+        name="server-takes-lists",
+        takes_objects=False,
+        expected_in_query='primary_tag: {\n                id: "p1"\n                _relation__owner: "g1"',
+        expected_warnings=0,
+    ),
+    LinkOwnerSaveCase(
+        name="server-takes-objects",
+        takes_objects=True,
+        expected_in_query='primary_tag: {\n                peer: {\n                    id: "p1"\n                }',
+        expected_warnings=1,
+    ),
+]
+
+
+@pytest.mark.parametrize("case", [pytest.param(tc, id=tc.name) for tc in LINK_OWNER_SAVE_CASES])
+@pytest.mark.parametrize("client_type", client_types)
+async def test_save_sends_the_link_owner_only_to_a_server_that_takes_lists(
+    httpx_mock: HTTPXMock,
+    clients: BothClients,
+    location_schema: NodeSchemaAPI,
+    client_type: str,
+    case: LinkOwnerSaveCase,
+) -> None:
+    httpx_mock.add_response(
+        method="POST", json=_server_answer(takes_objects=case.takes_objects), match_headers=QUESTION_TRACKER
+    )
+    httpx_mock.add_response(method="POST", json=CREATED, match_headers=CREATE_TRACKER)
+    node = _build_location(
+        clients, client_type, location_schema, {**LOCATION, "primary_tag": {"id": "p1", "_relation__owner": "g1"}}
+    )
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        if isinstance(node, InfrahubNode):
+            await node.save()
+        else:
+            node.save()
+
+    mutation = json.loads(httpx_mock.get_requests()[-1].content)["query"]
+    assert case.expected_in_query in mutation
+    assert ("_relation__owner" in mutation) is not case.takes_objects
+    assert len([warning for warning in caught if "_relation__owner" in str(warning.message)]) == case.expected_warnings
 
 
 @pytest.mark.parametrize("client_type", client_types)

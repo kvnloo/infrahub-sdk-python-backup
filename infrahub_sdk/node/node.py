@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import warnings
 from collections.abc import Iterable, Mapping, Sequence
 from copy import copy, deepcopy
 from dataclasses import dataclass
@@ -703,11 +704,35 @@ class InfrahubNodeBase:
                 key = "peers" if rel_schema.cardinality == RelationshipCardinality.MANY else "peer"
                 data[name] = {key: data[name]}
 
+        self._remove_link_owners(data=data)
+
         node_metadata = data.get("node_metadata", {})
         for entry in node_metadata.pop("field_owners", []):
             data.setdefault(entry["field"], {})["owners"] = entry["owners"]
         if "node_metadata" in data and not node_metadata:
             data.pop("node_metadata")
+
+    def _remove_link_owners(self, data: dict[str, Any]) -> None:
+        # A server that takes relationship objects refuses the owner of a link, where an older server stores it.
+        names: list[str] = []
+        for name in self._relationships:
+            relationship_input = data.get(name)
+            if not isinstance(relationship_input, dict):
+                continue
+            peers = [relationship_input.get("peer"), *relationship_input.get("peers", [])]
+            removed = [
+                peer.pop("_relation__owner") for peer in peers if isinstance(peer, dict) and "_relation__owner" in peer
+            ]
+            if any(owner is not None for owner in removed):
+                names.append(name)
+        if names:
+            warnings.warn(
+                f"This Infrahub server stores no owner on the link to a peer, so '_relation__owner' is not sent for "
+                f"{', '.join(repr(name) for name in names)} of {self._schema.kind}. "
+                "Use 'owners' on the relationship to set the owners of the relationship.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
 
     @staticmethod
     def _keeps_unmodified_key(data_item: dict, item_key: str) -> bool:
